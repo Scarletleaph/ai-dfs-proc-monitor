@@ -1,0 +1,2 @@
+# No external dependencies. Python 3.10+ stdlib only.
+# (kept as an explicit file so CI/tooling that expects one doesn't break)
