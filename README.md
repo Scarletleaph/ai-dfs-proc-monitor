@@ -2,18 +2,8 @@
 
 Watches a storage or infrastructure service and decides whether it is
 **Healthy, Degraded, Hung or Failed**, then tells a human when it matters.
-Works with NFS (built for NFS-Ganesha), DNS and S3 endpoints. Python 3.10+,
+Works with NFS Ganesha, DNS and S3 endpoints. Python 3.10+,
 no dependencies.
-
-## Why not a port check?
-
-A hung process still passes a port check, because the kernel accepts TCP
-connections on its behalf. Against NFS-Ganesha 4.3 frozen with `SIGSTOP`:
-
-| Check | Result |
-|---|---|
-| TCP connect to the NFS port | success in 0.1 ms |
-| NFS NULL call (this tool) | timeout: the service is hung |
 
 ## Use it
 
