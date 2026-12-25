@@ -29,6 +29,10 @@ class BadResponse(Exception):
     """The service answered, but with an error or something unparseable."""
 
 
+class ProbeRefused(Exception):
+    """The service is answering, but will not let this probe do its check."""
+
+
 class Probe:
     """Runs exchange() under one overall deadline and classifies the outcome."""
 
@@ -38,7 +42,12 @@ class Probe:
         self.port = port
         self.timeout_s = timeout_s
         self.slow_threshold_s = slow_threshold_s
+        self._start = 0.0
         self._deadline = 0.0
+
+    def diagnose(self) -> str:
+        """Extra detail for the human after a timeout. Never moves the belief."""
+        return ""
 
     def exchange(self) -> None:
         raise NotImplementedError
@@ -48,12 +57,12 @@ class Probe:
             socket.getaddrinfo(self.host, self.port)
         except OSError:
             return ProbeResult(Observation.INCONCLUSIVE, None)
-        start = time.monotonic()
-        self._deadline = start + self.timeout_s
+        self._start = time.monotonic()
+        self._deadline = self._start + self.timeout_s
         try:
             self.exchange()
             obs = (Observation.SUCCESS_SLOW
-                   if time.monotonic() - start > self.slow_threshold_s
+                   if time.monotonic() - self._start > self.slow_threshold_s
                    else Observation.SUCCESS_FAST)
         except TimeoutError:
             obs = Observation.TIMEOUT
@@ -61,9 +70,11 @@ class Probe:
             obs = Observation.ERROR_REFUSED
         except (BadResponse, ConnectionError, ssl.SSLError):
             obs = Observation.ERROR_RESPONSE
+        except ProbeRefused:
+            obs = Observation.INCONCLUSIVE
         except OSError:  # no route, network down, out of descriptors, ...
             obs = Observation.INCONCLUSIVE
-        return ProbeResult(obs, round((time.monotonic() - start) * 1000, 1))
+        return ProbeResult(obs, round((time.monotonic() - self._start) * 1000, 1))
 
     def _left(self) -> float:
         left = self._deadline - time.monotonic()
@@ -114,6 +125,141 @@ class NFSProbe(Probe):
             r = struct.unpack(">6I", self._recv_exact(sock, size)[:24])
         if r[0] != xid or r[1] != 1 or r[2] != 0 or r[5] != 0:
             raise BadResponse(f"RPC error: {r}")
+
+
+def _xdr(data: bytes) -> bytes:
+    """XDR variable-length opaque: length, bytes, zero padding to 4."""
+    return struct.pack(">I", len(data)) + data + b"\0" * (-len(data) % 4)
+
+
+class NFSFileProbe(Probe):
+    """Look up a name that does not exist, inside a real export (NFSv4.0).
+
+    NULL is answered before any filesystem code runs. Attributes of a known
+    file can come from the server's cache. A fresh random name should be in
+    neither, so the server has to ask the filesystem. Read-only: the healthy
+    answer is "no such file".
+
+    A lookup stuck in the filesystem holds a server worker thread. Sending a
+    new one every few seconds would use the threads up, so after a timeout
+    this keeps waiting on the same request instead of sending another.
+    """
+
+    NOENT = 2
+    # PERM, ACCESS, WRONGSEC, MINOR_VERS_MISMATCH: our setup, not its health
+    REFUSED = {1, 13, 10016, 10021}
+
+    def __init__(self, *args, export: str, uid: int = 0, gid: int = 0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.export = export
+        self.uid = uid
+        self.gid = gid
+        self._sock: socket.socket | None = None  # open while a reply is owed
+        self._sent = 0.0
+        self._xid = 0
+        self._ops = 0
+        self._buf = b""
+
+    def diagnose(self) -> str:
+        r = NFSProbe(self.host, self.port, self.timeout_s).probe()
+        if r.observation in (Observation.SUCCESS_FAST, Observation.SUCCESS_SLOW):
+            return ("NFS NULL still answers but the lookup does not: look at the "
+                    "filesystem behind the server, or stuck worker threads.")
+        if r.observation == Observation.TIMEOUT:
+            return "NFS NULL does not answer either: the whole server is stuck."
+        return ""
+
+    def exchange(self) -> None:
+        if self._sock:
+            try:
+                self._finish()
+                return
+            except TimeoutError:
+                if self._sock:
+                    raise
+            except OSError:
+                pass  # connection died, e.g. the server restarted: ask again
+            except BadResponse:
+                if self._buf:
+                    raise  # it did answer, badly; an empty close means restart
+        self._start = time.monotonic()
+        self._deadline = max(self._deadline, self._start + self.timeout_s)
+        self._send()
+        self._finish()
+
+    def _send(self) -> None:
+        self._sent = time.monotonic()
+        self._xid = random.getrandbits(32)
+        self._buf = b""
+        names = [n.encode() for n in self.export.split("/") if n]
+        names.append(b".probe-%016x" % random.getrandbits(64))
+        self._ops = len(names) + 1
+        cred = (struct.pack(">I", 0) + _xdr(b"nfs-monitor")
+                + struct.pack(">3I", self.uid, self.gid, 0))
+        msg = struct.pack(">6I", self._xid, 0, 2, 100003, 4, 1)      # COMPOUND
+        msg += struct.pack(">I", 1) + _xdr(cred) + struct.pack(">2I", 0, 0)
+        msg += _xdr(b"") + struct.pack(">3I", 0, self._ops, 24)      # PUTROOTFH
+        msg += b"".join(struct.pack(">I", 15) + _xdr(n) for n in names)  # LOOKUPs
+        sock = self._connect()
+        # Notice a server host that vanished while we wait on an old request.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+        self._sock = sock
+        try:
+            sock.sendall(struct.pack(">I", 0x80000000 | len(msg)) + msg)
+        except OSError:
+            self._drop()
+            raise
+
+    def _drop(self) -> None:
+        if self._sock:
+            self._sock.close()
+        self._sock = None
+
+    def _finish(self) -> None:
+        self._start = self._sent  # latency counts from when we first asked
+        try:
+            while len(self._buf) < 4 or len(self._buf) < 4 + self._size():
+                self._buf += self._recv(self._sock, 4096)
+        except TimeoutError as e:
+            if e.errno is not None:  # keepalive gave up, not our deadline
+                self._drop()
+            raise
+        except BaseException:
+            self._drop()
+            raise
+        self._drop()
+        try:
+            self._check(self._buf[4:])
+        except struct.error:
+            raise BadResponse("truncated NFS reply") from None
+
+    def _size(self) -> int:
+        size = struct.unpack(">I", self._buf[:4])[0] & 0x7FFFFFFF
+        if size > 65536:
+            raise BadResponse("not an RPC reply")
+        return size
+
+    def _check(self, r: bytes) -> None:
+        xid, kind, denied = struct.unpack_from(">3I", r)
+        if xid != self._xid or kind != 1:
+            raise BadResponse("not a reply to this request")
+        if denied:
+            raise ProbeRefused("RPC credentials rejected")
+        pos = 20 + struct.unpack_from(">I", r, 16)[0]  # skip the verifier
+        accepted, = struct.unpack_from(">I", r, pos)
+        if accepted:
+            raise BadResponse(f"RPC error {accepted}")
+        status, tag = struct.unpack_from(">2I", r, pos + 4)
+        done, = struct.unpack_from(">I", r, pos + 12 + tag + -tag % 4)
+        if status in self.REFUSED:
+            raise ProbeRefused(f"NFS status {status}")
+        if status != self.NOENT:
+            raise BadResponse(f"NFS status {status}")
+        if done != self._ops:
+            raise BadResponse(f"export {self.export} not found")
 
 
 class DNSProbe(Probe):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Watch one real service and escalate to a human when it looks unhealthy.
 
-    python3 monitor.py watch nfs  --host 10.0.0.5
+    python3 monitor.py watch nfs  --host 10.0.0.5 --export /data
     python3 monitor.py watch dns  --host 10.0.0.2 --name example.com
     python3 monitor.py watch s3   --host s3.local --port 6001 --tls
     python3 monitor.py feedback <incident-id> Hung --note "FSAL deadlock"
@@ -20,7 +20,7 @@ from pathlib import Path
 from agent.belief import HiddenState, Observation
 from agent.core import ProcessMonitorAgent
 from agent.policy import Action
-from agent.probes import DNSProbe, HTTPProbe, NFSProbe, OSCheck, TCPProbe
+from agent.probes import DNSProbe, HTTPProbe, NFSFileProbe, NFSProbe, OSCheck, TCPProbe
 
 PORTS = {"nfs": 2049, "dns": 53, "s3": 443, "tcp": None}
 SEVERITY = {"Healthy": 0, "Blind": 1, "Degraded": 1, "Hung": 2, "Failed": 2}
@@ -82,9 +82,12 @@ class Monitor:
         self.paged_state = state
         summary = self.agent.summary_for_human()
         if state == "Blind":
-            summary = ("The probe cannot reach the target at all (routing or name "
-                       "resolution). Its state is unknown.\n" + summary)
-        self._write({"event": "escalated", "state": state,
+            summary = ("The probe could not do its check (no route, name resolution, "
+                       "or access denied). The target's state is unknown.\n" + summary)
+        detail = self.probe.diagnose() if state == "Hung" else ""
+        if detail:
+            summary = detail + "\n" + summary
+        self._write({"event": "escalated", "state": state, "detail": detail,
                      "belief": self.agent.case.belief.as_dict(),
                      "history": self.agent.case.history})
         self._notify(f"[{self.incident}] {self.name}: {state}\n{summary}")
@@ -120,6 +123,8 @@ def append(path: Path, record: dict) -> None:
 def build_probe(a):
     common = dict(host=a.host, port=a.port or PORTS[a.service],
                   timeout_s=a.timeout, slow_threshold_s=a.slow)
+    if a.service == "nfs" and a.export:
+        return NFSFileProbe(**common, export=a.export, uid=a.uid, gid=a.gid)
     if a.service == "nfs":
         return NFSProbe(**common, version=a.nfs_version)
     if a.service == "dns":
@@ -145,7 +150,10 @@ def main() -> int:
     pid.add_argument("--pidfile")
     w.add_argument("--webhook", help="URL that accepts a JSON {text: ...} POST")
     w.add_argument("--log", default="incidents.jsonl")
-    w.add_argument("--nfs-version", type=int, default=4)
+    w.add_argument("--export", help="NFSv4 path to check with a real lookup")
+    w.add_argument("--uid", type=int, default=0, help="uid for the lookup")
+    w.add_argument("--gid", type=int, default=0, help="gid for the lookup")
+    w.add_argument("--nfs-version", type=int, default=4, help="for NULL, without --export")
     w.add_argument("--name", default="localhost", help="DNS name to query")
     w.add_argument("--path", default="/", help="HTTP path for s3")
     w.add_argument("--tls", action="store_true")
@@ -172,6 +180,8 @@ def main() -> int:
         p.error("tcp needs --port")
     if a.service == "tcp":
         log("warning: a tcp check cannot detect a hung process")
+    if a.service == "nfs" and not a.export:
+        log("warning: without --export, a stuck filesystem behind NFS goes unseen")
     os_check = OSCheck(a.pid, a.pidfile) if a.pid or a.pidfile else None
     probe = build_probe(a)
     mon = Monitor(f"{a.service}://{a.host}:{probe.port}", probe, os_check,
